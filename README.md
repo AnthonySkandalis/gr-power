@@ -32,4 +32,8 @@ The browser suite uses a temporary loopback server and the snapshot generation t
 
 ## Publishing
 
-This checkout contains the generated website. A publishing job that replaces the website may overwrite changes made directly on gh-pages. Preserve the frontend files in the publishing process before deploying. Leave the existing snapshot cadence in place.
+Publish GitHub Pages from the root of the frontend branch. Merge UI changes there.
+The automated publisher replaces gh-pages. Leave that branch available for data updates.
+The live dashboard reads only data.json and history.json from the raw gh-pages URLs.
+Local development uses the checked-in fixtures. A service worker retains the last valid
+response for each file and labels cached responses. Snapshot publication frequency is unchanged.

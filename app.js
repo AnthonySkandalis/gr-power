@@ -174,7 +174,11 @@ function netImport(i) {
 
 async function fetchJson(name) {
   const firstVisit = navigator.serviceWorker && !navigator.serviceWorker.controller;
-  const r = await fetch(name, { cache: 'no-cache' });
+  // The publisher can replace gh-pages wholesale. Only consume its JSON.
+  const source = location.hostname === 'anthonyskandalis.github.io'
+    ? 'https://raw.githubusercontent.com/AnthonySkandalis/gr-power/gh-pages/' + name
+    : name;
+  const r = await fetch(source, { cache: 'no-cache', credentials: 'omit' });
   if (!r.ok) throw new Error(`${name}: HTTP ${r.status}`);
   const data = await r.json();
   if (!Number.isFinite(Date.parse(data.start)) || !Number.isInteger(data.hours) || data.hours < 1 ||

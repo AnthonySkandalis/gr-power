@@ -1,6 +1,8 @@
 // Cache only this dashboard's shell. Always request snapshots from the network
 // first. Flag fallbacks even if the device reports that it is connected.
 const CACHE = 'gr-power-v2-' + self.registration.scope;
+const remote = 'https://raw.githubusercontent.com/AnthonySkandalis/gr-power/gh-pages/';
+const production = self.location.hostname === 'anthonyskandalis.github.io';
 const APP = ['./', 'index.html', 'app.css', 'app.js', 'charts.js', 'time.js', 'manifest.webmanifest',
   'extras.js', 'market.js', 'now.js', 'now.css', 'prices.js', 'price-math.js', 'prices.css', 'power.js', 'power.css',
   'icons/icon.svg', 'icons/apple-touch-icon.png', 'icons/icon-192.png', 'icons/icon-512.png'];
@@ -13,14 +15,21 @@ self.addEventListener('activate', event => {
 });
 self.addEventListener('fetch', event => {
   const request = event.request;
-  if (request.method !== 'GET' || !request.url.startsWith(self.registration.scope)) return;
-  const key = request.url.split('?')[0];
+  if (request.method !== 'GET') return;
+  const url = request.url.split('?')[0];
+  const snapshot = production && (url === remote + 'data.json' || url === remote + 'history.json');
+  if (!snapshot && !url.startsWith(self.registration.scope)) return;
+  // Preserve the local cache keys used by installed versions.
+  const key = snapshot ? self.registration.scope + url.slice(remote.length) : url;
   const name = key.slice(self.registration.scope.length);
   if (name === 'data.json' || name === 'history.json') {
     event.respondWith((async () => {
       const cache = await caches.open(CACHE);
       try {
-        const response = await fetch(request);
+        // Older open tabs may still request relative JSON paths.
+        const response = production
+          ? await fetch(remote + name, { cache: 'no-cache', credentials: 'omit' })
+          : await fetch(request);
         if (!response.ok) throw new Error('Snapshot unavailable');
         const data = await response.clone().json();
         if (!Array.isArray(data.prices?.GR) || data.prices.GR.length !== data.hours ||
