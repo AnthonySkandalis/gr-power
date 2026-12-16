@@ -1,8 +1,13 @@
 // GR Power: reads data.json / history.json (made by `python -m entsoe_tp dashboard`) and shows them.
 // All data is UTC; it is shown in Athens time or UTC (Settings).
 
-import { axisNumber, columnChart, h, segmentedBar, sparkline, timeChart } from './charts.js';
-import { DAY, HOUR, addDays, dayKey, fmtDay, fmtDayHour, fmtHour, fmtMonth, local, monthKey, relativeDay, startOfDay } from './time.js';
+import { columnChart, h, segmentedBar, sparkline, timeChart } from './charts.js';
+import { HOUR, addDays, dayKey, fmtDay, fmtDayHour, fmtHour, local, relativeDay, startOfDay } from './time.js';
+
+import * as dashboard from './now.js';
+import * as grid from './power.js';
+import { priceDashboard } from './prices.js';
+import { alertSettings, updateAlerts, externalMarket } from './extras.js';
 
 const ZONES = [
   { code: 'GR', name: 'Greece', short: 'GR', color: 'var(--c-blue)' },
@@ -46,12 +51,20 @@ const STALE_HOURS = 15; // two downloads a day; older than this means one was mi
 const saved = (k, fallback) => { try { return localStorage.getItem(k) ?? fallback; } catch { return fallback; } };
 const save = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } };
 
+function selectedZones() {
+  try {
+    const codes = JSON.parse(saved('priceZones', 'null'));
+    if (Array.isArray(codes)) return new Set(codes);
+  } catch { /* Discard malformed preferences. */ }
+  return new Set(['GR', 'BG', 'IT_SOUTH']);
+}
+
 const state = {
   tab: saved('tab', 'now'),
   tz: saved('tz', 'Europe/Athens'),
   theme: saved('theme', 'auto'),
   priceRange: saved('priceRange', '3d'),
-  priceZones: new Set(JSON.parse(saved('priceZones', '["GR","BG","IT_SOUTH"]'))),
+  priceZones: selectedZones(),
   powerArea: saved('powerArea', 'GR'),
   powerRange: saved('powerRange', '3d'),
   flowRange: saved('flowRange', '3d'),
@@ -60,7 +73,9 @@ const state = {
   fetchedAt: 0,
   offline: false,
 };
-if (!TITLES[state.tab]) state.tab = 'now';
+if (!Object.hasOwn(TITLES, state.tab)) state.tab = 'now';
+if (!['UTC','Europe/Athens'].includes(state.tz)) state.tz = 'Europe/Athens';
+if (!['3d','7d','30d','1y','custom'].includes(state.priceRange)) state.priceRange = '3d';
 
 let T0 = 0;      // first hour of data.json
 let N = 0;       // hours in data.json
@@ -89,14 +104,12 @@ const when = (ms) => {
 
 const range = (i0, i1) => Array.from({ length: Math.max(0, i1 - i0) }, (_, k) => i0 + k);
 const slice = (arr, i0, i1) => range(i0, i1).map((i) => (arr && i >= 0 && i < arr.length ? arr[i] : null));
-const sumOrNull = (vals) => { let s = null; for (const v of vals) if (v != null) s = (s ?? 0) + v; return s; };
-const mean = (vals) => { const v = vals.filter((x) => x != null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
 const lastIndex = (arr, upto) => { for (let i = Math.min(upto, (arr?.length ?? 0) - 1); i >= 0; i--) if (arr[i] != null) return i; return -1; };
 
 // Hour window [i0, i1) for a range preset, in local days: yesterday..tomorrow, the last week, or everything.
 function hourWindow(preset) {
-  const now = Date.now();
-  const back = { '3d': -1, '7d': -5, '14d': -13 }[preset] ?? -1;
+  const now = Math.max(T0, Math.min(Date.now(), timeAt(N - 1)));
+  const back = { '3d': -1, '7d': -5, '14d': -12 }[preset] ?? -1;
   const i0 = Math.max(0, idx(addDays(now, back, state.tz)));
   const i1 = Math.min(N, idx(addDays(now, 2, state.tz)));
   return { i0, i1, minEnd: Math.min(N, idx(addDays(now, 1, state.tz))) };
@@ -115,86 +128,79 @@ function fuelGroups(area) {
     const keys = Object.keys(gen).filter((k) => (f.psr ? f.psr.includes(k) : !KNOWN_PSR.has(k)));
     if (!keys.length) continue;
     const values = new Array(N).fill(null);
-    for (let i = 0; i < N; i++) values[i] = sumOrNull(keys.map((k) => gen[k][i]));
+    for (let i = 0; i < N; i++) values[i] = grid.strictSum(keys.map((k) => gen[k][i]));
     out.push({ ...f, values, keys });
   }
   return out;
 }
 
-// Latest hour at which (nearly) every production type of the area has reported.
 function lastGenIndex(area, upto) {
-  const gen = state.data.generation?.[area]?.gen;
-  if (!gen) return -1;
-  const keys = Object.keys(gen);
-  const from = Math.max(0, upto - 96);
-  const counts = {};
-  let target = 0;
-  for (let i = from; i <= upto; i++) {
-    counts[i] = keys.reduce((a, k) => a + (gen[k][i] != null ? 1 : 0), 0);
-    target = Math.max(target, counts[i]);
+  for (let i = Math.min(upto, N - 1); i >= 0; i--) {
+    if (totalGen(area, i) != null) return i;
   }
-  if (!target) return -1;
-  const need = target >= 6 ? target - 1 : target;
-  for (let i = upto; i >= from; i--) if (counts[i] >= need) return i;
   return -1;
 }
 
 function totalGen(area, i) {
   const gen = state.data.generation?.[area]?.gen || {};
-  return sumOrNull(Object.values(gen).map((a) => a[i]));
+  return grid.strictSum(Object.values(gen).map(a => a[i]));
 }
+
 function renewableShare(area, i) {
   const gen = state.data.generation?.[area]?.gen || {};
   const total = totalGen(area, i);
   if (!total) return null;
-  const ren = sumOrNull(Object.entries(gen).filter(([k]) => RENEWABLE.has(k)).map(([, a]) => a[i])) ?? 0;
-  return ren / total;
+  const keys = Object.keys(gen).filter(k => RENEWABLE.has(k));
+  return keys.reduce((sum, k) => sum + gen[k][i], 0) / total;
 }
 
 function borderSeries(code, measure) {
   const b = state.data.flows?.[code]?.[measure];
-  if (!b) return null;
-  const out = new Array(N).fill(null);
-  for (let i = 0; i < N; i++) {
-    const o = b.out?.[i], n = b.in?.[i];
-    out[i] = o == null && n == null ? null : (o ?? 0) - (n ?? 0);
-  }
-  return out;
+  return b ? range(0, N).map(i => grid.net(b, i)) : null;
 }
-// Latest hour with physical flows on (nearly) every border.
+
 function lastFlowIndex(upto) {
-  const lasts = BORDERS.map((b) => lastIndex(borderSeries(b.code, 'physical'), upto)).filter((i) => i >= 0);
-  if (!lasts.length) return -1;
-  const newest = Math.max(...lasts);
-  return Math.min(...lasts.filter((i) => newest - i <= 24));
-}
-function netImport(i) {
-  let total = null;
-  for (const b of BORDERS) {
-    const v = borderSeries(b.code, 'physical')?.[i];
-    if (v != null) total = (total ?? 0) - v;
+  for (let i = Math.min(upto, N - 1); i >= 0; i--) {
+    if (netImport(i) != null) return i;
   }
-  return total;
+  return -1;
+}
+
+function netImport(i) {
+  return grid.netImports(state.data.flows, BORDERS, i);
 }
 
 // ---------------------------------------------------------------- loading
 
 async function fetchJson(name) {
+  const firstVisit = navigator.serviceWorker && !navigator.serviceWorker.controller;
   const r = await fetch(name, { cache: 'no-cache' });
   if (!r.ok) throw new Error(`${name}: HTTP ${r.status}`);
-  return r.json();
+  const data = await r.json();
+  if (!Number.isFinite(Date.parse(data.start)) || !Number.isInteger(data.hours) || data.hours < 1 ||
+      !Array.isArray(data.prices?.GR) || data.prices.GR.length !== data.hours ||
+      !Number.isFinite(Date.parse(data.generated_at))) throw new Error('Invalid snapshot');
+  // The initial request may finish before the service worker controls this tab.
+  // Seed the same cache with this response without making another request.
+  if (firstVisit && globalThis.caches) {
+    const scope = new URL('./', location.href).href;
+    caches.open('gr-power-v2-' + scope).then(async cache => {
+      if (!(await cache.match(name))) await cache.put(name, new Response(JSON.stringify(data)));
+    }).catch(() => {});
+  }
+  return { data, cached: r.headers.get('X-GR-Cached') === '1' };
 }
 
 async function loadData() {
   document.getElementById('view').classList.add('loading');
   try {
-    const data = await fetchJson('data.json');
+    const { data, cached } = await fetchJson('data.json');
     state.data = data;
     state.history = null;
     T0 = Date.parse(data.start);
     N = data.hours;
     state.fetchedAt = Date.now();
-    state.offline = false;
+    state.offline = cached;
   } catch (err) {
     state.offline = true;
     console.warn(err);
@@ -205,7 +211,9 @@ async function loadData() {
 
 async function ensureHistory() {
   if (state.history) return state.history;
-  state.history = await fetchJson('history.json');
+  const { data, cached } = await fetchJson('history.json');
+  state.history = data;
+  state.historyCached = cached;
   return state.history;
 }
 
@@ -231,10 +239,11 @@ function runState(run) {
 function statusInfo() {
   const d = state.data;
   if (!d) return { state: 'error', text: state.offline ? 'Offline' : 'Loading…' };
+  if (state.offline) return { state: 'stale', text: 'Saved · ' + when(Date.parse(d.generated_at)) };
   const made = Date.parse(d.generated_at);
   const age = (Date.now() - made) / HOUR;
   const rs = runState(d.last_run);
-  const st = age > STALE_HOURS || rs === 'failed' || rs === 'unfinished' ? 'stale' : 'ok';
+  const st = age > STALE_HOURS || rs === 'failed' || rs === 'unfinished' || rs === 'completed_with_errors' ? 'stale' : 'ok';
   return { state: st, text: `Updated ${when(made)}` };
 }
 
@@ -249,7 +258,7 @@ function renderChrome() {
 
   const banner = document.getElementById('banner');
   const msgs = [];
-  if (state.offline && state.data) msgs.push('No connection. Showing the data loaded earlier.');
+  if (state.offline && state.data) msgs.push('Refresh unavailable. Showing a saved snapshot.');
   else if (state.offline) msgs.push('Could not load the data. Check the connection and pull the app back up to try again.');
   if (state.data) {
     const age = (Date.now() - Date.parse(state.data.generated_at)) / HOUR;
@@ -272,7 +281,9 @@ function infoIcon() {
 }
 
 function render() {
+  view.dataset.tab = state.tab;
   renderChrome();
+  updateAlerts({ state, saved, save, fmtPrice });
   if (!state.data) {
     view.replaceChildren(h('div', { class: 'empty', text: state.offline ? 'No data available yet.' : 'Loading…' }));
     return;
@@ -280,6 +291,7 @@ function render() {
   const build = { now: nowView, prices: pricesView, power: powerView, flows: flowsView }[state.tab];
   try {
     view.replaceChildren(...build());
+    if (state.tab === 'prices') view.append(externalMarket(state, fmtPrice));
   } catch (err) {
     console.error(err);
     view.replaceChildren(h('div', { class: 'empty', text: `Something went wrong drawing this page: ${err.message}` }));
@@ -340,11 +352,6 @@ function daysIn(i0, i1) {
   return days;
 }
 
-// Index of local midnight on or before hour `i` of a series starting at `t0`.
-function startOfDayIndex(i, t0) {
-  return Math.max(0, Math.floor((startOfDay(t0 + i * HOUR, state.tz) - t0) / HOUR));
-}
-
 // ---------------------------------------------------------------- Now
 
 function nowView() {
@@ -352,53 +359,73 @@ function nowView() {
   const now = Date.now();
   const iNow = idx(now);
   const out = [];
-
-  // Hero: Greek day-ahead price this hour, with today and tomorrow as columns.
+  const tz = state.tz;
+  const clock = i => dashboard.clock(timeAt(i), tz);
   const gr = d.prices?.GR;
-  const today = idx(startOfDay(now, state.tz));
-  const tomorrow = idx(addDays(now, 1, state.tz));
-  const dayAfter = Math.min(N, idx(addDays(now, 2, state.tz)));
+  const today = idx(startOfDay(now, tz));
+  const tomorrow = idx(addDays(now, 1, tz));
+  const dayAfter = idx(addDays(now, 2, tz));
   const todayVals = slice(gr, today, tomorrow);
   const tomorrowVals = slice(gr, tomorrow, dayAfter);
-  const hasTomorrow = tomorrowVals.some((v) => v != null);
-  const stats = (vals, i0) => {
-    const v = vals.map((x, k) => [x, i0 + k]).filter(([x]) => x != null);
-    if (!v.length) return null;
-    const lo = v.reduce((a, b) => (b[0] < a[0] ? b : a)), hi = v.reduce((a, b) => (b[0] > a[0] ? b : a));
-    return { avg: mean(vals), lo, hi };
-  };
-  const todayCount = todayVals.filter((v) => v != null).length;
-  const st = todayCount >= 20 ? stats(todayVals, today) : null;
-  const stT = tomorrowVals.filter((v) => v != null).length >= 20 ? stats(tomorrowVals, tomorrow) : null;
-  // This hour's price, or the latest one in the data when this hour's is missing (e.g. a download failed).
-  let iPrice = iNow;
-  if (gr?.[iNow] == null) {
-    const j = lastIndex(gr, iNow);
-    if (j >= 0 && iNow - j <= 48) iPrice = j;
-  }
+  const count = vals => vals.filter(Number.isFinite).length;
+  const coverage = vals => `${count(vals)}/${vals.length} h`;
+  const hasTomorrow = count(tomorrowVals) > 0;
+  const avg = dashboard.average(todayVals);
+  const next = dashboard.average(tomorrowVals);
+  const week = slice(gr, iNow - 167, iNow + 1);
+  const threshold = Number(saved('highPrice', '300'));
+
+  const last = lastIndex(gr, iNow);
+  const iPrice = last >= 0 && iNow - last <= 48 ? last : iNow;
   const price = gr?.[iPrice];
-  const priceHours = `${fmtHour(timeAt(iPrice), state.tz)}–${fmtHour(timeAt(iPrice + 1), state.tz)}`;
+  const priceHours = `${clock(iPrice)}–${clock(iPrice + 1)}`;
   const end = hasTomorrow ? dayAfter : tomorrow;
-  const colTimes = range(today, end).map(timeAt);
-  const fact = (label, v) => h('span', {}, `${label} `, h('b', { text: v }));
-  out.push(h('section', { class: 'card' },
-    h('div', { class: 'hero-label', text: iPrice === iNow ? `Day-ahead price, Greece · ${priceHours}` : `Latest day-ahead price in the data, Greece · ${relativeDay(timeAt(iPrice), now, state.tz).toLowerCase()} ${priceHours}` }),
+  const previous = dashboard.yesterday(timeAt(iNow), tz);
+  const delta = (value, ref) => {
+    const diff = dashboard.change(value, ref);
+    if (!diff) return null;
+    const sign = diff.delta > 0 ? '+' : '';
+    return h('span', { class: 'now-delta', text: sign + fmtPrice(diff.delta) +
+      (diff.percent == null ? '' : ` (${sign}${nf2.format(diff.percent)}%)`) });
+  };
+  const metric = (name, value, detail) => h('div', {}, h('span', { text: name }),
+    h('strong', { text: fmtPrice(value) }), h('small', {}, detail));
+  const extremes = dashboard.extremes(todayVals);
+  const hero = h('section', { class: 'card now-hero' },
+    h('div', { class: 'hero-label', text: iPrice === iNow ? `Day-ahead price, Greece · ${priceHours}` :
+      `Latest available price, Greece · ${relativeDay(timeAt(iPrice), now, tz)} ${priceHours}` }),
     h('div', { class: 'hero' },
-      h('span', { class: 'value', text: price == null ? '–' : fmtPrice(price) }),
-      h('span', { class: 'unit', text: '/MWh' })),
-    st ? h('div', { class: 'facts' },
-      fact('Today avg', fmtPrice(st.avg)),
-      fact('min', `${fmtPrice(st.lo[0])} at ${fmtHour(timeAt(st.lo[1]), state.tz)}`),
-      fact('max', `${fmtPrice(st.hi[0])} at ${fmtHour(timeAt(st.hi[1]), state.tz)}`),
-      stT ? fact('Tomorrow avg', fmtPrice(stT.avg)) : null)
-      : h('div', { class: 'facts', text: `Today: ${todayCount} of ${todayVals.length} hours in the data so far.` }),
-    colTimes.length ? columnChart({
-      times: colTimes, values: slice(gr, today, end), highlight: iNow - today, fmt: fmtPrice, tz: state.tz,
+      h('span', { class: 'value', text: fmtPrice(price) }),
+      h('span', { class: 'unit', text: '/MWh' }),
+      price < 0 ? h('b', { class: 'now-negative', text: 'Negative' }) :
+        price != null && price >= threshold ? h('b', { class: 'now-high', text: 'High' }) : null),
+    iPrice === iNow && price != null ? h('div', { class: 'facts' },
+      previous != null && gr?.[idx(previous)] != null
+        ? h('span', {}, delta(price, gr[idx(previous)]), ' vs yesterday at this hour')
+        : 'No matching price yesterday') : null,
+    h('div', { class: 'now-averages' },
+      metric('Today', avg, coverage(todayVals)),
+      metric('Tomorrow', next, next != null && avg != null ? h('span', {}, delta(next, avg), ' vs today') : coverage(tomorrowVals)),
+      metric('7-day average', dashboard.average(week), count(week) === 168 ? 'Through this hour' : coverage(week))),
+    count(todayVals) || hasTomorrow ? columnChart({
+      times: range(today, end).map(timeAt), values: slice(gr, today, end), highlight: iNow - today, threshold, fmt: fmtPrice, tz,
       name: 'Greece', label: 'Hourly day-ahead prices in Greece, today' + (hasTomorrow ? ' and tomorrow' : ''),
       dividers: [{ t: timeAt(today), label: 'Today' }, ...(hasTomorrow ? [{ t: timeAt(tomorrow), label: 'Tomorrow' }] : [])],
     }) : null,
-    hasTomorrow ? null : h('p', { class: 'note', text: 'Tomorrow’s prices are added by the afternoon download (14:17 UTC), after the auction results are out.' })));
+    extremes ? h('div', { class: 'facts' },
+      h('span', {}, 'Low ', h('b', { text: fmtPrice(extremes.low.value) }), ' at ' + clock(today + extremes.low.index)),
+      h('span', {}, 'High ', h('b', { text: fmtPrice(extremes.high.value) }), ' at ' + clock(today + extremes.high.index))) :
+      h('p', { class: 'note', text: 'Today is incomplete. Daily statistics require every hour.' }),
+    hasTomorrow ? null : h('p', { class: 'note', text: 'Tomorrow’s prices are pending the afternoon update.' }));
+  const plot = hero.querySelector('.plot');
+  if (plot) plot.append(legend([
+    { name: 'Current', color: 'var(--accent)', shape: 'area' },
+    { name: 'Negative', color: 'var(--good)', shape: 'area' },
+    { name: '≥ ' + fmtPrice(threshold), color: 'var(--critical)', shape: 'area' },
+  ]));
+  out.push(hero);
 
+  const readings = i => `${when(timeAt(i))} · ${iNow === i ? 'this hour' : (iNow - i) + 'h ago'}`;
   // Tiles.
   const load = d.load?.GR;
   const iLoad = lastIndex(load?.actual, iNow);
@@ -410,45 +437,85 @@ function nowView() {
     const diff = f ? (a - f) / f : null;
     tiles.push(tile({
       label: 'Load', value: nf0.format(a), unit: 'MW', tab: 'power',
-      detail: `${when(timeAt(iLoad))}${diff == null ? '' : ` · ${diff >= 0 ? '+' : '−'}${nf1.format(Math.abs(diff * 100))}% vs forecast`}`,
+      detail: `actual · ${readings(iLoad)}${diff == null ? '' : ` · ${diff >= 0 ? '+' : '−'}${nf1.format(Math.abs(diff * 100))}% vs forecast`}`,
       spark: slice(load.actual, iLoad - 47, iLoad + 1),
     }));
-  }
+  } else tiles.push(tile({ label: 'Load', value: '–', tab: 'power', detail: 'No actual readings' }));
   if (iGen >= 0) {
     const share = renewableShare('GR', iGen);
     tiles.push(tile({
       label: 'Renewables', value: share == null ? '–' : `${Math.round(share * 100)}`, unit: '%', tab: 'power',
-      detail: `of generation · ${when(timeAt(iGen))}`,
+      detail: `actual · ${readings(iGen)}`,
       spark: range(iGen - 47, iGen + 1).map((i) => (i >= 0 ? renewableShare('GR', i) : null)), sparkColor: 'var(--c-aqua)',
     }));
-  }
+  } else tiles.push(tile({ label: 'Renewables', value: '–', tab: 'power', detail: 'Incomplete generation' }));
   if (iFlow >= 0) {
     const net = netImport(iFlow);
     tiles.push(tile({
-      label: net >= 0 ? 'Net imports' : 'Net exports', value: nf0.format(Math.abs(net ?? 0)), unit: 'MW', tab: 'flows',
-      detail: `physical · ${when(timeAt(iFlow))}`,
+      label: net >= 0 ? 'Net imports' : 'Net exports', value: net == null ? '–' : nf0.format(Math.abs(net)), unit: 'MW', tab: 'flows',
+      detail: `physical · ${readings(iFlow)}`,
       spark: range(iFlow - 47, iFlow + 1).map((i) => (i >= 0 ? netImport(i) : null)), sparkColor: 'var(--c-violet)',
     }));
-  }
+  } else tiles.push(tile({ label: 'Net flows', value: '–', tab: 'flows', detail: 'Incomplete border data' }));
   const ws = d.wind_solar_forecast?.GR;
   if (ws) {
-    const sum = (i) => sumOrNull(Object.values(ws).map((a) => a[i]));
+    const sum = (i) => grid.windSolar(ws, i);
     const v = sum(iNow);
     tiles.push(tile({
       label: 'Wind + solar', value: v == null ? '–' : nf0.format(v), unit: 'MW', tab: 'power',
       detail: `day-ahead forecast · ${fmtHour(timeAt(iNow), state.tz)}`,
       spark: range(iNow - 23, iNow + 25).map((i) => (i >= 0 && i < N ? sum(i) : null)), sparkColor: 'var(--c-yellow)',
     }));
-  }
-  if (tiles.length) out.push(h('div', { class: 'tiles' }, tiles));
+  } else tiles.push(tile({ label: 'Wind + solar', value: '–', tab: 'power', detail: 'No forecast' }));
+
+  const tileGroup = h('div', { class: 'tiles' }, tiles);
+  out.push(tileGroup);
+
+  // Daily blocks are elapsed delivery hours, including both repeated hours in autumn.
+  const windows = card('Price windows', 'Average €/MWh over consecutive hours');
+  windows.classList.add('now-windows');
+  const results = h('div', { 'aria-live': 'polite' });
+  const sizes = [1, 2, 3, 4, 6, 8];
+  let length = Number(saved('nowWindow', '3'));
+  if (!sizes.includes(length)) length = 3;
+  const showWindows = () => {
+    const day = (label, values, start) => {
+      const pair = dashboard.extremes(values, length);
+      const row = (name, { index, value }) => h('div', { class: 'now-period' }, name,
+        h('span', { text: clock(start + index) + '–' + clock(start + index + length) }),
+        h('strong', { text: fmtPrice(value) }));
+      const negative = values.filter(v => v < 0).length;
+      const high = values.filter(v => v != null && v >= threshold).length;
+      return h('div', { class: 'now-day' },
+        h('div', { class: 'card-head' }, h('strong', { text: label }),
+          pair ? h('span', {},
+            h('span', { class: negative ? 'now-negative' : '', text: negative + 'h negative' }), ' · ',
+            h('span', { class: high ? 'now-high' : '', text: high + 'h high' }))
+            : h('span', { text: count(values) ? coverage(values) + ' · incomplete' : 'Unavailable' })),
+        pair ? row('Cheapest', pair.low) : null,
+        pair ? row('Costliest', pair.high) : null);
+    };
+    results.replaceChildren(day('Today', todayVals, today), day('Tomorrow', tomorrowVals, tomorrow));
+  };
+  const chooser = h('div', { class: 'seg-control', role: 'group', 'aria-label': 'Window length' },
+    sizes.map(size => h('button', { type: 'button', text: size + 'h', 'aria-pressed': String(size === length),
+      onclick: event => {
+        length = size;
+        save('nowWindow', length);
+        for (const option of chooser.children) option.setAttribute('aria-pressed', String(option === event.currentTarget));
+        showWindows();
+      } })));
+  showWindows();
+  windows.append(chooser, results, h('p', { class: 'note', text: `High ≥ ${fmtPrice(threshold)}/MWh · First window shown on ties` }));
+  out.push(windows);
 
   // Generation mix at the latest complete hour.
   if (iGen >= 0) {
-    const groups = fuelGroups('GR').map((g) => ({ ...g, value: g.values[iGen] ?? 0 })).filter((g) => g.value > 0.5);
+    const groups = fuelGroups('GR').map((g) => ({ ...g, value: g.values[iGen] ?? 0 })).filter((g) => g.value > 0);
     groups.sort((a, b) => b.value - a.value);
     const total = groups.reduce((a, g) => a + g.value, 0);
     out.push(card(
-      h('div', { class: 'card-head' }, h('h2', { text: 'Generation mix' }), h('span', { class: 'aside', text: when(timeAt(iGen)) })),
+      h('div', { class: 'card-head' }, h('h2', { text: 'Generation mix' }), h('span', { class: 'aside', text: readings(iGen) })),
       `Greece, actual generation by type. Total ${fmtMW(total)}.`,
       segmentedBar(groups, { fmt: fmtMW }),
       h('div', { class: 'list' }, groups.map((g) => {
@@ -459,144 +526,59 @@ function nowView() {
       }))));
   }
 
-  // Neighbours' prices this hour.
-  const zoneNow = ZONES.map((z) => ({ ...z, v: d.prices?.[z.code]?.[iPrice] })).filter((z) => z.v != null);
-  if (zoneNow.length > 1) {
-    const maxAbs = Math.max(...zoneNow.map((z) => Math.abs(z.v)));
-    out.push(card(
-      h('div', { class: 'card-head' }, h('h2', { text: 'Prices next door' }), h('span', { class: 'aside', text: (iPrice === iNow ? '' : relativeDay(timeAt(iPrice), now, state.tz).toLowerCase() + ' ') + priceHours })),
-      'Day-ahead price of the same hour, €/MWh.',
-      h('div', { class: 'list' }, zoneNow.map((z) => {
-        const bar = h('i');
-        bar.style.width = `${(Math.abs(z.v) / maxAbs) * 100}%`;
-        bar.style.background = z.code === 'GR' ? 'var(--accent)' : 'var(--muted)';
-        const diff = z.code === 'GR' || price == null ? null : z.v - price;
-        return h('div', { class: 'row plain' + (z.code === 'GR' ? ' hl' : '') },
-          h('span', { class: 'name', text: z.name }),
-          h('span', { class: 'num' }, fmtPrice(z.v), diff == null ? null : h('small', { text: `${diff >= 0 ? '+' : '−'}${nf2.format(Math.abs(diff))} vs GR` })),
-          h('span', { class: 'meter' }, bar));
-      }))));
-  }
+  if (iGen < 0) out.push(card('Generation mix', 'No complete generation hour available.'));
+  const generation = out.at(-1);
+  generation.classList.add('now-mix');
+
+  const zoneNow = ZONES.map(z => ({ ...z, v: d.prices?.[z.code]?.[iPrice] }))
+    .filter(z => Number.isFinite(z.v)).sort((a, b) => a.v - b.v);
+  const rank = dashboard.rank(zoneNow, price);
+  const minPrice = Math.min(0, ...zoneNow.map(z => z.v));
+  const span = Math.max(0, ...zoneNow.map(z => z.v)) - minPrice || 1;
+  const region = card('Prices next door',
+    (rank ? `Greece ${rank.tied ? 'tied ' : ''}#${rank.position} of ${rank.count} reporting zones, cheapest first` :
+      'No Greek price for this hour') + ' · ' + when(timeAt(iPrice)) + ' · €/MWh',
+    h('div', { class: 'list' }, zoneNow.map(z => {
+      const bar = h('i');
+      bar.style.marginLeft = ((Math.min(z.v, 0) - minPrice) / span * 100) + '%';
+      bar.style.width = (Math.abs(z.v) / span * 100) + '%';
+      bar.style.background = z.code === 'GR' ? 'var(--accent)' : 'var(--muted)';
+      const diff = z.code === 'GR' || price == null ? null : z.v - price;
+      return h('div', { class: 'row plain' + (z.code === 'GR' ? ' hl' : '') },
+        h('span', { class: 'name', text: z.name }),
+        h('span', { class: 'num' }, fmtPrice(z.v), diff == null ? null :
+          h('small', { text: `${diff >= 0 ? '+' : '−'}${nf2.format(Math.abs(diff))} vs GR` })),
+        h('span', { class: 'meter' }, bar));
+    })),
+    zoneNow.length < ZONES.length ? h('p', { class: 'note', text: 'Missing prices for ' +
+      ZONES.filter(z => !zoneNow.some(r => r.code === z.code)).map(z => z.name).join(', ') }) : null);
+  region.classList.add('now-region');
+  out.push(region);
+
+  // Keep the headline fixed so there's always a way back to customization.
+  const options = [['chart', 'Price chart', hero.querySelector('.plot, .chart')],
+    ['tiles', 'System indicators', tileGroup], ['windows', 'Price windows', windows],
+    ['mix', 'Generation mix', generation], ['region', 'Prices next door', region]];
+  out.push(h('details', { class: 'now-customize' }, h('summary', { text: 'Customize dashboard' }),
+    h('div', {}, options.filter(([, , node]) => node).map(([key, title, node]) => {
+      const setting = 'nowCard.' + key;
+      node.classList.add('now-optional');
+      node.hidden = saved(setting, 'show') === 'hide';
+      return h('label', {}, h('input', { type: 'checkbox', checked: !node.hidden,
+        onchange: event => {
+          node.hidden = !event.target.checked;
+          save(setting, node.hidden ? 'hide' : 'show');
+        } }), title);
+    }))));
   return out;
 }
 
 // ---------------------------------------------------------------- Prices
 
 function pricesView() {
-  const out = [];
-  const preset = state.priceRange;
-  out.push(h('div', { class: 'filters' },
-    segControl([['3d', '3D'], ['7d', '7D'], ['30d', '30D'], ['1y', '1Y']], preset, (v) => {
-      state.priceRange = v; save('priceRange', v); render();
-    }, 'Time range')));
-  const zones = ZONES.filter((z) => state.data.prices?.[z.code]);
-  out.push(h('div', { class: 'chips', role: 'group', 'aria-label': 'Bidding zones' }, zones.map((z) => {
-    const on = state.priceZones.has(z.code);
-    const key = h('span', { class: 'key key-line' });
-    key.style.setProperty('--k', z.color);
-    return h('button', {
-      type: 'button', class: 'chip', 'aria-pressed': String(on),
-      onclick: () => {
-        if (on && state.priceZones.size === 1) return;
-        on ? state.priceZones.delete(z.code) : state.priceZones.add(z.code);
-        save('priceZones', JSON.stringify([...state.priceZones]));
-        render();
-      },
-    }, key, z.short);
-  })));
-  const shown = zones.filter((z) => state.priceZones.has(z.code));
-  const holder = h('div');
-  out.push(holder);
-
-  const draw = (src, t0, hours, i0, i1, daily) => {
-    // src: {prices}, arrays aligned with t0 hourly.
-    const tAt = (i) => t0 + i * HOUR;
-    let times, series, step = HOUR;
-    if (daily) {
-      // Daily averages over local days (at least 20 hours present).
-      const days = new Map();
-      for (let i = i0; i < i1; i++) {
-        const t = tAt(i);
-        const k = dayKey(t, state.tz);
-        if (!days.has(k)) days.set(k, { t: startOfDay(t, state.tz), idx: [] });
-        days.get(k).idx.push(i);
-      }
-      const list = [...days.values()];
-      times = list.map((x) => x.t);
-      step = DAY;
-      series = shown.map((z) => ({
-        name: z.name, color: z.color, width: z.code === 'GR' ? 2.25 : 1.75,
-        values: list.map((x) => { const v = x.idx.map((i) => src.prices[z.code]?.[i]).filter((v) => v != null); return v.length >= 20 ? mean(v) : null; }),
-      }));
-    } else {
-      times = range(i0, i1).map(tAt);
-      series = shown.map((z) => ({
-        name: z.name, color: z.color, width: z.code === 'GR' ? 2.25 : 1.75, curve: i1 - i0 <= 8 * 24 ? 'step' : 'linear',
-        values: slice(src.prices[z.code], i0, i1),
-      }));
-    }
-    // Draw Greece on top.
-    series.sort((a, b) => (a.name === 'Greece') - (b.name === 'Greece'));
-    const chart = timeChart({
-      times, step, series, fmt: fmtPrice, tz: state.tz, now: Date.now(), height: 210, showYear: daily,
-      label: `Day-ahead prices of ${shown.map((z) => z.name).join(', ')}`,
-    });
-    const rangeText = { '3d': 'Yesterday to tomorrow', '7d': 'Last 7 days', '30d': 'Last 30 days', '1y': 'Last 12 months' }[preset];
-    const sub = `${rangeText} · ${daily ? 'daily averages' : 'hourly'} · ${tzName()}`;
-
-    // Averages over the range, and a table of daily (or monthly) averages.
-    const upToNow = Math.min(i1, Math.floor((Date.now() - t0) / HOUR) + 1);
-    const avgs = shown.map((z) => ({ ...z, v: mean(slice(src.prices[z.code], i0, upToNow)) }));
-    const rows = [];
-    const groupKey = daily ? (t) => monthKey(t, state.tz) : (t) => dayKey(t, state.tz);
-    const groups = new Map();
-    for (let i = i0; i < i1; i++) {
-      const k = groupKey(tAt(i));
-      if (!groups.has(k)) groups.set(k, { t: tAt(i), idx: [] });
-      groups.get(k).idx.push(i);
-    }
-    for (const g of [...groups.values()].reverse()) {
-      rows.push([daily ? fmtMonth(g.t, state.tz, { year: true }) : fmtDay(g.t, state.tz),
-        ...shown.map((z) => { const v = mean(g.idx.map((i) => src.prices[z.code]?.[i])); return v == null ? '–' : nf2.format(v); })]);
-    }
-    const maxAbs = Math.max(1, ...avgs.map((a) => Math.abs(a.v ?? 0)));
-    holder.replaceChildren(
-      card('Day-ahead prices, €/MWh', sub, chart,
-        tableView(daily ? 'Monthly averages' : 'Daily averages', [daily ? 'Month' : 'Day', ...shown.map((z) => z.short)], rows)),
-      card('Average over the period', 'Up to the current hour, €/MWh.',
-        h('div', { class: 'list' }, avgs.map((a) => {
-          const bar = h('i');
-          bar.style.width = `${(Math.abs(a.v ?? 0) / maxAbs) * 100}%`;
-          bar.style.background = a.code === 'GR' ? 'var(--accent)' : 'var(--muted)';
-          return h('div', { class: 'row plain' + (a.code === 'GR' ? ' hl' : '') }, h('span', { class: 'name', text: a.name }),
-            h('span', { class: 'num', text: fmtPrice(a.v) }), h('span', { class: 'meter' }, bar));
-        }))));
-  };
-
-  if (preset === '3d' || preset === '7d') {
-    const w = hourWindow(preset);
-    const i1 = trimEnd(w.i0, w.i1, w.minEnd, shown.map((z) => state.data.prices[z.code]));
-    draw(state.data, T0, N, w.i0, i1, false);
-  } else {
-    holder.append(h('div', { class: 'empty', text: 'Loading price history…' }));
-    ensureHistory().then((hist) => {
-      if (state.tab !== 'prices' || state.priceRange !== preset) return;
-      const t0 = Date.parse(hist.start);
-      const now = Date.now();
-      const from = preset === '30d' ? addDays(now, -29, state.tz) : addDays(now, -364, state.tz);
-      let i0 = Math.max(0, Math.floor((from - t0) / HOUR));
-      // Start where the stored history starts.
-      const first = Math.min(...shown.map((z) => (hist.prices[z.code] || []).findIndex((v, i) => i >= i0 && v != null)).filter((i) => i >= 0));
-      if (isFinite(first)) i0 = startOfDayIndex(first, t0);
-      let i1 = Math.min(hist.hours, Math.floor((addDays(now, 2, state.tz) - t0) / HOUR));
-      const minEnd = Math.min(hist.hours, Math.floor((addDays(now, 1, state.tz) - t0) / HOUR));
-      i1 = trimEnd(i0, i1, minEnd, shown.map((z) => hist.prices[z.code]));
-      draw(hist, t0, hist.hours, i0, i1, preset === '1y');
-    }).catch((err) => {
-      holder.replaceChildren(h('div', { class: 'empty', text: `Could not load the price history (${err.message}).` }));
-    });
-  }
-  return out;
+  return priceDashboard({
+    state, zones: ZONES, ensureHistory, render, saved, save, segControl, card, tableView, legend, fmtPrice,
+  });
 }
 
 // ---------------------------------------------------------------- Power
@@ -623,7 +605,41 @@ function powerView() {
   const i1 = trimEnd(w.i0, w.i1, w.minEnd, [load.actual, load.forecast, ...groups.map((g) => g.values), ...Object.values(ws)]);
   const times = range(w.i0, i1).map(timeAt);
   const now = Date.now();
-  const rangeText = { '3d': 'Yesterday to tomorrow', '7d': 'Last 7 days', '14d': 'Last 14 days' }[state.powerRange];
+  const rangeText = fmtDay(times[0], state.tz) + ' – ' + fmtDay(times.at(-1), state.tz);
+
+  const latestText = i => i < 0 ? 'unavailable' : when(timeAt(i));
+  const upto = idx(now);
+  const gen = d.generation?.[area]?.gen;
+  const observed = range(w.i0, i1).map(i => grid.residual(load.actual, gen, i));
+  const predicted = range(w.i0, i1).map(i => grid.residual(load.forecast, ws, i));
+  const price = slice(d.prices?.[area], w.i0, i1);
+  if (observed.some(Number.isFinite) || predicted.some(Number.isFinite)) {
+    const tomorrow = idx(addDays(now, 1, state.tz));
+    const evening = range(tomorrow, tomorrow + 25).filter(i => {
+      const hour = local(timeAt(i), state.tz).H;
+      return hour >= 16 && hour <= 22;
+    });
+    const ramp = grid.eveningRamp(evening.map(i => grid.residual(load.forecast, ws, i)));
+    const rampText = !ramp ? 'Incomplete forecast' : !ramp.mw ? 'No increase'
+      : `+${fmtMW(ramp.mw)} · ${fmtHour(timeAt(evening[ramp.start]), state.tz)}–${fmtHour(timeAt(evening[ramp.start+1]), state.tz)}`;
+    const series = [
+      { name: 'Actual', values: observed, color: 'var(--accent)' },
+      { name: 'Forecast', values: predicted, color: 'var(--c-violet)', dash: true },
+    ].filter(s => s.values.some(Number.isFinite));
+    const last = lastIndex(observed, idx(now) - w.i0);
+    out.push(card('Residual load, MW', `${rangeText} · Load less wind and solar · ${tzName()}`,
+      h('div', { class: 'power-readings' },
+        gridReading(last < 0 ? 'Actual' : 'Actual · ' + when(times[last]), fmtMW(observed[last])),
+        gridReading('Tomorrow · steepest rise, 16–22h', rampText)),
+      timeChart({ times, series, fmt: fmtMW, tz: state.tz, now, height: 190, label: 'Residual load' }),
+      legend(series),
+      price.some(Number.isFinite) ? [
+        h('p', { class: 'grid-caption', text: 'Day-ahead price, €/MWh' }),
+        timeChart({ times, series: [{ name: 'Price', values: price, color: 'var(--c-orange)' }],
+          fmt: fmtPrice, tz: state.tz, now, height: 132, label: 'Day-ahead price alongside residual load' }),
+      ] : null,
+      h('p', { class: 'note', text: 'Gaps indicate missing inputs. The ramp compares consecutive forecast hours.' })));
+  }
 
   // Generation by type, with actual load drawn over it.
   if (groups.length) {
@@ -631,23 +647,23 @@ function powerView() {
     const series = load.actual ? [{ name: 'Load', color: 'var(--ink)', values: slice(load.actual, w.i0, i1), width: 1.5 }] : [];
     const days = daysIn(w.i0, i1);
     const rows = days.slice().reverse().map((dd) => {
-      const cells = groups.map((g) => sumOrNull(dd.hours.map((i) => g.values[i])));
-      const n = dd.hours.filter((i) => groups.some((g) => g.values[i] != null)).length;
-      const total = sumOrNull(cells);
-      return [fmtDay(dd.t, state.tz) + (n && n < dd.hours.length ? ' *' : ''), ...cells.map((v) => fmtGWh(v == null ? null : v / 1000)), fmtGWh(total == null ? null : total / 1000)];
+      const full = dd.hours.length === (addDays(dd.t, 1, state.tz) - dd.t) / HOUR;
+      const cells = groups.map(g => full ? grid.strictSum(dd.hours.map(i => g.values[i])) : null);
+      const total = grid.strictSum(cells);
+      return [fmtDay(dd.t, state.tz), ...cells.map((v) => fmtGWh(v == null ? null : v / 1000)), fmtGWh(total == null ? null : total / 1000)];
     }).filter((r) => r.slice(1).some((c) => c !== '–'));
     const cons = d.generation?.[area]?.cons;
-    out.push(card('Generation by type, MW', `${rangeText} · actual · ${tzName()}`,
-      timeChart({ times, stack, series, fmt: fmtMW, tz: state.tz, now, height: 220, total: 'Total generation', zero: true,
+    out.push(card('Generation by type, MW', `${rangeText} · latest complete mix ${latestText(lastGenIndex(area, upto))} · ${tzName()}`,
+      timeChart({ times, stack, series, fmt: fmtMW, tz: state.tz, now, height: 220, total: 'Reported generation', zero: true,
         label: `Actual generation by type in ${AREAS.find((a) => a.code === area).name}` }),
       legend([...groups.map((g) => ({ name: g.name, color: g.color, shape: 'area' })), ...(series.length ? [{ name: 'Load', color: 'var(--ink)' }] : [])]),
-      h('p', { class: 'note', text: 'Actual values arrive with a delay, so the latest hours are empty until the next download.' + (cons ? ' Pumping and battery charging are not included.' : '') }),
+      h('p', { class: 'note', text: 'Stacks show reported groups only. Daily totals require complete data.' + (cons ? ' Pumping and battery charging are not included.' : '') }),
       rows.length ? tableView('Daily energy, GWh', ['Day', ...groups.map((g) => g.name), 'Total'], rows) : null));
   }
 
   // Load: actual and day-ahead forecast.
   if (load.actual || load.forecast) {
-    out.push(card('Load, MW', `${rangeText} · ${tzName()}`,
+    out.push(card('Load, MW', `${rangeText} · actual ${latestText(lastIndex(load.actual, upto))} · ${tzName()}`,
       timeChart({ times, fmt: fmtMW, tz: state.tz, now, height: 170,
         series: [
           ...(load.forecast ? [{ name: 'Day-ahead forecast', color: 'var(--accent)', values: slice(load.forecast, w.i0, i1), dash: true }] : []),
@@ -661,12 +677,12 @@ function powerView() {
     const gen = d.generation?.[area]?.gen || {};
     const keys = psrs.filter((k) => gen[k]);
     if (!keys.length) return null;
-    return range(w.i0, i1).map((i) => sumOrNull(keys.map((k) => gen[k][i])));
+    return range(w.i0, i1).map((i) => grid.strictSum(keys.map((k) => gen[k][i])));
   };
   const fcOf = (psrs) => {
     const keys = psrs.filter((k) => ws[k]);
     if (!keys.length) return null;
-    return range(w.i0, i1).map((i) => sumOrNull(keys.map((k) => ws[k][i])));
+    return range(w.i0, i1).map((i) => grid.strictSum(keys.map((k) => ws[k][i])));
   };
   const wsSeries = [];
   const wsLegend = [];
@@ -677,7 +693,8 @@ function powerView() {
     if (a || f) wsLegend.push({ name, color });
   }
   if (wsSeries.length) {
-    out.push(card('Wind and solar, MW', `${rangeText} · solid: actual, dashed: day-ahead forecast`,
+    const actual = range(0, N).map(i => grid.windSolar(gen, i));
+    out.push(card('Wind and solar, MW', `${rangeText} · latest combined actual ${latestText(lastIndex(actual, upto))} · dashed forecast`,
       timeChart({ times, series: wsSeries, fmt: fmtMW, tz: state.tz, now, height: 170, zero: true, label: 'Wind and solar, actual and forecast' }),
       legend([...wsLegend, { name: 'Forecast', color: 'var(--ink-2)', dash: true }])));
   }
@@ -686,6 +703,54 @@ function powerView() {
 }
 
 // ---------------------------------------------------------------- Flows
+
+function gridReading(label, value, tone = '') {
+  return h('div', {}, h('span', { text: label }), h('strong', { text: value, class: tone }));
+}
+
+function gridDirection(mw) {
+  if (mw == null) return '–';
+  return mw === 0 ? 'Balanced' : (mw > 0 ? 'Export ' : 'Import ') + fmtMW(Math.abs(mw));
+}
+
+function gridMargin(cap) {
+  if (!cap) return 'Unavailable';
+  const used = cap.ratio == null ? 'Zero NTC' : nf1.format(cap.ratio * 100) + '%';
+  return used + ' · ' + fmtMW(Math.abs(cap.margin)) + (cap.margin < 0 ? ' over' : ' left');
+}
+
+function borderReadings(d, b, i) {
+  const m = grid.flowMetrics(d, b.code, i);
+  const alignment = m.counter === null ? '' : m.counter ? ' · uphill' : ' · downhill';
+  return h('div', { class: 'power-readings' },
+    gridReading('Physical', gridDirection(m.physical), m.physical > 0 ? 'exporting' : m.physical < 0 ? 'importing' : ''),
+    gridReading('Net schedule', gridDirection(m.scheduled)),
+    gridReading('Physical − scheduled', m.deviation == null ? '–' : (m.deviation > 0 ? '+' : '') + fmtMW(m.deviation)),
+    gridReading('Import NTC · scheduled', gridMargin(m.imports)),
+    gridReading('Export NTC · scheduled', gridMargin(m.exports)),
+    gridReading('GR − ' + b.short + ' · €/MWh', fmtPrice(m.spread) + alignment, m.counter ? 'uphill' : ''));
+}
+
+function borderInspector(d, b, i0, i1, latest) {
+  const hours = range(i0, i1).filter(i => {
+    const m = grid.flowMetrics(d, b.code, i);
+    return m.physical != null || m.scheduled != null;
+  });
+  if (!hours.length) return null;
+  const initial = hours.includes(latest) ? latest : hours[0];
+  const label = i => fmtDayHour(timeAt(i), state.tz);
+  // Distinguish the repeated local hour when daylight saving ends.
+  const hourLabel = i => label(i) === label(i - 1) || label(i) === label(i + 1)
+    ? label(i) + ' (' + fmtHour(timeAt(i), 'UTC') + ' UTC)' : label(i);
+  const selection = h('select', { 'aria-label': b.name + ' flow hour' },
+    hours.map(i => h('option', {
+      value: String(i), selected: i === initial,
+      text: hourLabel(i) + (i === latest ? ' · latest physical' : ''),
+    })));
+  const panel = h('div', { 'aria-live': 'polite' }, borderReadings(d, b, initial));
+  selection.addEventListener('change', () => panel.replaceChildren(borderReadings(d, b, Number(selection.value))));
+  return h('div', {}, h('label', { class: 'flow-hour' }, 'Inspect', selection), panel);
+}
 
 function flowsView() {
   const d = state.data;
@@ -700,19 +765,28 @@ function flowsView() {
 
   if (iFlow >= 0) {
     const net = netImport(iFlow);
+    const actual = d.load?.GR?.actual?.[iFlow];
+    const dependency = actual > 0 ? nf1.format(100 * net / actual) + '%' : '–';
     out.push(card(
       h('div', { class: 'card-head' }, h('h2', { text: 'Cross-border flows' }), h('span', { class: 'aside', text: when(timeAt(iFlow)) })),
-      `Physical flows, MW. Greece is ${net >= 0 ? 'importing' : 'exporting'} ${fmtMW(Math.abs(net))} in total.`,
+      'Latest hour with all five physical flows · MW',
+      h('div', { class: 'power-readings' },
+        gridReading('Greece · net physical', gridDirection(-net), net > 0 ? 'importing' : net < 0 ? 'exporting' : ''),
+        gridReading('Net imports / actual load', dependency)),
       borderMap(borders, iFlow)));
+  } else {
+    out.push(card('Cross-border flows', 'No common hour across all five borders. Net imports and import dependency unavailable.'));
   }
 
   const w = hourWindow(state.flowRange);
-  const all = borders.flatMap((b) => ['physical', 'scheduled', 'ntc'].map((m) => borderSeries(b.code, m)));
+  const all = borders.flatMap((b) => [borderSeries(b.code, 'physical'), borderSeries(b.code, 'scheduled'),
+    d.flows[b.code].ntc?.in, d.flows[b.code].ntc?.out]);
   const i1 = trimEnd(w.i0, w.i1, w.minEnd, all);
   const times = range(w.i0, i1).map(timeAt);
-  const rangeText = { '3d': 'Yesterday to tomorrow', '7d': 'Last 7 days', '14d': 'Last 14 days' }[state.flowRange];
+  const rangeText = fmtDay(times[0], state.tz) + ' – ' + fmtDay(times.at(-1), state.tz);
   out.push(h('h3', { class: 'section-title', text: 'By border' }));
   out.push(h('p', { class: 'small', text: `${rangeText} · ${tzName()} · above zero: Greece exports, below zero: Greece imports.` }));
+  out.push(h('p', { class: 'small', text: 'Uphill means physical flow toward the cheaper market. NTC use compares net schedules with directional limits. Remaining margins are estimates, not published available capacity.' }));
   for (const b of borders) {
     const phys = borderSeries(b.code, 'physical');
     const sched = borderSeries(b.code, 'scheduled');
@@ -724,9 +798,10 @@ function flowsView() {
     if (phys) series.push({ name: 'Physical', color: 'var(--accent)', values: slice(phys, w.i0, i1) });
     const iLast = lastIndex(phys, Math.min(idx(now), N - 1));
     const v = iLast >= 0 ? phys[iLast] : null;
-    const latest = v == null ? 'No recent physical flow data.' : `Latest: Greece ${v >= 0 ? 'exports' : 'imports'} ${fmtMW(Math.abs(v))} (${when(timeAt(iLast))}).`;
+    const latest = v == null ? 'No recent physical flow data.' : `Physical · ${gridDirection(v)} · ${when(timeAt(iLast))}`;
     out.push(card(`Greece – ${b.name}`, latest,
-      timeChart({ times, series, fmt: fmtMW, tz: state.tz, now, height: 140, zero: true, label: `Flows between Greece and ${b.name}` }),
+      borderInspector(d, b, w.i0, i1, iLast),
+      timeChart({ times, series, fmt: v => v === 0 ? '0 MW' : gridDirection(v), tz: state.tz, now, height: 180, zero: true, label: `Flows between Greece and ${b.name}` }),
       legend([
         ...(phys ? [{ name: 'Physical', color: 'var(--accent)' }] : []),
         ...(sched ? [{ name: 'Scheduled', color: 'var(--c-orange)', dash: true }] : []),
@@ -735,10 +810,15 @@ function flowsView() {
   }
   // Daily net flows.
   const days = daysIn(w.i0, Math.min(i1, idx(now) + 1));
-  const rows = days.slice().reverse().map((dd) => [fmtDay(dd.t, state.tz),
-    ...borders.map((b) => { const s = sumOrNull(dd.hours.map((i) => borderSeries(b.code, 'physical')?.[i])); return fmtGWh(s == null ? null : s / 1000); })]);
+  const rows = days.slice().reverse().map(dd => [fmtDay(dd.t, state.tz),
+    ...borders.map(b => {
+      const values = dd.hours.map(i => grid.net(d.flows[b.code].physical, i));
+      const expected = (addDays(dd.t, 1, state.tz) - dd.t) / HOUR;
+      const count = values.filter(Number.isFinite).length;
+      return count === expected ? fmtGWh(grid.strictSum(values) / 1000) : `${count}/${expected} h`;
+    })]);
   if (rows.length) out.push(h('section', { class: 'card' }, h('h2', { text: 'Daily net physical flow, GWh' }),
-    h('p', { class: 'sub', text: 'Positive: Greece exports.' }),
+    h('p', { class: 'sub', text: 'Positive values indicate exports, negative values imports. Incomplete days show hours reported.' }),
     h('div', { class: 'table-wrap' }, h('table', {},
       h('thead', {}, h('tr', {}, ['Day', ...borders.map((b) => b.short)].map((c) => h('th', { text: c })))),
       h('tbody', {}, rows.map((r) => h('tr', {}, r.map((c) => h('td', { text: c })))))))));
@@ -760,6 +840,8 @@ function borderMap(borders, i) {
   for (const b of borders) {
     const v = borderSeries(b.code, 'physical')?.[i];
     const line = el('line', { x1: home.x, y1: home.y, x2: b.x, y2: b.y, class: 'link' + (v ? ' active' : '') }, svg);
+    const color = v > 0 ? 'var(--c-violet)' : 'var(--accent)';
+    if (v) line.style.stroke = color;
     line.style.strokeWidth = v ? String(1.5 + Math.min(4, Math.abs(v) / 400)) : '1.5';
     if (v) {
       // Arrow towards the receiving side, two thirds of the way along.
@@ -769,7 +851,7 @@ function borderMap(borders, i) {
       // Two thirds of the way from the sending side, clear of the label in the middle.
       const px = fx + (tx - fx) * 0.68, py = fy + (ty - fy) * 0.68;
       const s = 9;
-      el('path', { d: `M${px + ux * s},${py + uy * s}L${px - uy * s * 0.8 - ux * s * 0.4},${py + ux * s * 0.8 - uy * s * 0.4}L${px + uy * s * 0.8 - ux * s * 0.4},${py - ux * s * 0.8 - uy * s * 0.4}Z`, class: 'arrowhead' }, svg);
+      el('path', { d: `M${px + ux * s},${py + uy * s}L${px - uy * s * 0.8 - ux * s * 0.4},${py + ux * s * 0.8 - uy * s * 0.4}L${px + uy * s * 0.8 - ux * s * 0.4},${py - ux * s * 0.8 - uy * s * 0.4}Z`, class: 'arrowhead' }, svg).style.fill = color;
     }
     labels.push([b, v]);
   }
@@ -793,7 +875,7 @@ function borderMap(borders, i) {
   for (const b of borders) node(b.x, b.y, b.short, '', b.y > 100 ? b.name : null);
   const wrap = h('div', { class: 'map' });
   wrap.append(svg);
-  wrap.append(h('p', { class: 'note', text: 'Arrows point the way the power flows. Line width grows with the flow.' }));
+  wrap.append(h('p', { class: 'note', text: 'Blue arrows show imports, violet arrows show exports. Thicker lines indicate larger flows.' }));
   return wrap;
 }
 
@@ -813,6 +895,8 @@ function openSheet() {
       row('Result', run ? statusText[runState(run)] || run.status : '–'),
       row('Page data made', fmtFull(d?.generated_at)),
       row('Covers', d ? `${fmtDay(T0, state.tz)} – ${fmtDay(T0 + (N - 1) * HOUR, state.tz)}` : '–')),
+    h('p', { class: 'group-title', text: 'Greek price alerts' }),
+    alertSettings(saved, save, render),
     h('p', { class: 'group-title', text: 'Settings' }),
     h('div', { class: 'group' },
       h('div', { class: 'group-row' }, h('span', { text: 'Time zone' }),
@@ -858,7 +942,7 @@ setInterval(() => {
   if (hr !== lastHour) { lastHour = hr; render(); }
 }, 60e3);
 
-if ('serviceWorker' in navigator && location.protocol === 'https:') {
+if ('serviceWorker' in navigator && window.isSecureContext) {
   navigator.serviceWorker.register('sw.js').catch((err) => console.warn('Service worker:', err));
 }
 

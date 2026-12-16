@@ -126,7 +126,7 @@ function track(target, root, onAt, onLeave) {
   let touching = false;
   const at = (e) => {
     const r = target.getBoundingClientRect();
-    onAt(e.clientX - r.left, e);
+    onAt(e.clientX - r.left + Number(target.getAttribute('x')), e);
   };
   target.addEventListener('pointerdown', (e) => { touching = e.pointerType !== 'mouse'; at(e); });
   target.addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse' || touching) at(e); });
@@ -140,7 +140,10 @@ function observeWidth(root, draw) {
   let last = 0;
   const ro = new ResizeObserver(() => {
     const w = Math.round(root.clientWidth);
-    if (w > 0 && w !== last) { last = w; draw(w); }
+    if (w > 0 && w !== last) {
+      last = w;
+      requestAnimationFrame(() => { if (root.isConnected && w === last) draw(w); });
+    }
   });
   ro.observe(root);
 }
@@ -155,19 +158,20 @@ function observeWidth(root, draw) {
  * opts.total     label of the tooltip's total row for the stack
  */
 export function timeChart(opts) {
-  const { times, step = HOUR, series = [], stack = null, height = 190, fmt, tz, now = null,
+  const { times, step = HOUR, series = [], stack = null, height = 220, fmt, tz, now = null,
     zero = false, total = null, label = 'Chart' } = opts;
   const root = h('div', { class: 'chart', role: 'img', 'aria-label': label });
+  if (!times.length) return h('p', { class: 'note', text: 'No hours in this range.' });
   const tip = tooltip(root);
   const n = times.length;
   const stepped = (sr) => (sr.curve || opts.curve) === 'step';
 
-  // Stacked totals: a missing layer counts as 0 where any layer has a value.
+  // Draw only complete stacks.
   let cum = null;
   if (stack && stack.length) {
     cum = stack.map(() => new Array(n).fill(null));
     for (let i = 0; i < n; i++) {
-      if (!stack.some((l) => l.values[i] != null)) continue;
+      if (!stack.every((l) => l.values[i] != null)) continue;
       let acc = 0;
       stack.forEach((l, k) => { acc += Math.max(0, l.values[i] ?? 0); cum[k][i] = acc; });
     }
@@ -177,6 +181,7 @@ export function timeChart(opts) {
   if (cum) for (const v of cum[cum.length - 1]) if (v != null) { if (v > max) max = v; min = Math.min(min, 0); }
   if (min === Infinity) { min = 0; max = 1; }
   if (zero) { min = Math.min(min, 0); max = Math.max(max, 0); }
+  if (opts.symmetric) { max = Math.max(Math.abs(min), Math.abs(max), 1); min = -max; }
   const { lo, hi, ticks } = niceTicks(min, max, height < 140 ? 3 : 4);
 
   const t0 = times[0];
@@ -329,7 +334,8 @@ export function timeChart(opts) {
     }, () => { cross.setAttribute('visibility', 'hidden'); tip.hide(); });
   }
   observeWidth(root, draw);
-  return root;
+  if (opts.expanded) return root;
+  return expandable(root, opts, timeChart);
 }
 
 /**
@@ -337,8 +343,9 @@ export function timeChart(opts) {
  * opts.times, opts.values, opts.highlight (index), opts.fmt, opts.tz, opts.dividers [{t, label}]
  */
 export function columnChart(opts) {
-  const { times, values, highlight = -1, height = 150, fmt, tz, dividers = [], label = 'Chart' } = opts;
+  const { times, values, highlight = -1, height = 180, fmt, tz, dividers = [], label = 'Chart' } = opts;
   const root = h('div', { class: 'chart', role: 'img', 'aria-label': label });
+  if (!times.length) return h('p', { class: 'note', text: 'No hours in this range.' });
   const tip = tooltip(root);
   const n = times.length;
   const vals = values.filter((v) => v != null);
@@ -391,7 +398,8 @@ export function columnChart(opts) {
       const d = v >= 0
         ? `M${xl},${bot}V${top + r}Q${xl},${top} ${xl + r},${top}H${xr - r}Q${xr},${top} ${xr},${top + r}V${bot}Z`
         : `M${xl},${top}V${bot - r}Q${xl},${bot} ${xl + r},${bot}H${xr - r}Q${xr},${bot} ${xr},${bot - r}V${top}Z`;
-      const p = s('path', { d, class: 'bar' + (i === highlight ? ' bar-hl' : '') }, bars);
+      const tone = v < 0 ? ' bar-negative' : v >= opts.threshold ? ' bar-high' : '';
+      const p = s('path', { d, class: 'bar' + tone + (i === highlight ? ' bar-hl' : '') }, bars);
       marks.push(p);
     });
     // Label the extremes only.
@@ -412,7 +420,7 @@ export function columnChart(opts) {
       if (marks[i]) marks[i].classList.add('bar-active');
       const v = values[i];
       tip.show(m.l + i * slot + slot / 2, fmtDayHour(times[i], tz),
-        [{ color: i === highlight ? 'var(--accent)' : 'var(--muted)', shape: 'area', name: opts.name || '', value: v == null ? '–' : fmt(v) }]);
+        [{ color: i === highlight ? 'var(--accent)' : v < 0 ? 'var(--good)' : v >= opts.threshold ? 'var(--critical)' : 'var(--muted)', shape: 'area', name: opts.name || '', value: v == null ? '–' : fmt(v) }]);
     }, () => {
       if (active >= 0 && marks[active]) marks[active].classList.remove('bar-active');
       active = -1;
@@ -420,7 +428,8 @@ export function columnChart(opts) {
     });
   }
   observeWidth(root, draw);
-  return root;
+  if (opts.expanded) return root;
+  return expandable(root, opts, columnChart);
 }
 
 export function sparkline(values, { color = 'var(--ink-2)', height = 30, highlightLast = true } = {}) {
@@ -486,4 +495,31 @@ export function segmentedBar(parts, { fmt } = {}) {
   dismissers.set(root, () => tip.hide());
   observeWidth(root, draw);
   return root;
+}
+
+// A modal works in standalone iOS apps too. Redraw for orientation changes.
+export function expandable(root, opts, build) {
+  const title = opts.label || 'Chart';
+  const button = h('button', { type: 'button', class: 'expand-chart', text: '⤢  Expand',
+    'aria-label': 'Expand ' + title, onclick: () => {
+      const close = h('button', { type: 'button', class: 'link-button', text: 'Done', onclick: () => dialog.close() });
+      const stage = h('div', { class: 'chart-stage' });
+      const dialog = h('dialog', { class: 'focus-chart', 'aria-label': title },
+        h('div', { class: 'card-head' }, h('strong', { text: title }), close), stage);
+      const sibling = root.parentElement?.querySelector('.legend') || root.parentElement?.nextElementSibling;
+      const legend = sibling?.matches('.legend') ? sibling : null;
+      if (legend) dialog.append(legend.cloneNode(true));
+      const observer = new ResizeObserver(() => requestAnimationFrame(() => {
+        if (stage.clientHeight) stage.replaceChildren(build({ ...opts, expanded: true, height: Math.max(108, stage.clientHeight - 52) }));
+      }));
+      dialog.addEventListener('close', () => {
+        observer.disconnect();
+        dialog.remove();
+        button.focus({ preventScroll: true });
+      });
+      document.body.append(dialog);
+      dialog.showModal();
+      observer.observe(stage);
+    } });
+  return h('div', { class: 'plot' }, root, button);
 }

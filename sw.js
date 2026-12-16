@@ -1,55 +1,46 @@
-// Offline support. App files: served from the cache and refreshed in the background, so a new
-// version shows on the next launch. Data files: always fetched fresh, the cached copy only when offline.
-
-const CACHE = 'gr-power-v1';
+// Cache only this dashboard's shell. Always request snapshots from the network
+// first. Flag fallbacks even if the device reports that it is connected.
+const CACHE = 'gr-power-v2-' + self.registration.scope;
 const APP = ['./', 'index.html', 'app.css', 'app.js', 'charts.js', 'time.js', 'manifest.webmanifest',
+  'extras.js', 'market.js', 'now.js', 'now.css', 'prices.js', 'price-math.js', 'prices.css', 'power.js', 'power.css',
   'icons/icon.svg', 'icons/apple-touch-icon.png', 'icons/icon-192.png', 'icons/icon-512.png'];
-
-self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(APP)).then(() => self.skipWaiting()));
+const urls = new Set(APP.map(path => new URL(path, self.registration.scope).href));
+self.addEventListener('install', event => {
+  event.waitUntil(caches.open(CACHE).then(c => c.addAll(APP)).then(() => self.skipWaiting()));
 });
-
-self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim()),
-  );
+self.addEventListener('activate', event => {
+  event.waitUntil(self.clients.claim());
 });
-
-self.addEventListener('fetch', (event) => {
-  const req = event.request;
-  const url = new URL(req.url);
-  if (req.method !== 'GET' || url.origin !== location.origin) return;
-  const key = url.origin + url.pathname;
-
-  if (url.pathname.endsWith('.json')) {
+self.addEventListener('fetch', event => {
+  const request = event.request;
+  if (request.method !== 'GET' || !request.url.startsWith(self.registration.scope)) return;
+  const key = request.url.split('?')[0];
+  const name = key.slice(self.registration.scope.length);
+  if (name === 'data.json' || name === 'history.json') {
     event.respondWith((async () => {
       const cache = await caches.open(CACHE);
       try {
-        const res = await fetch(req);
-        if (res.ok) await cache.put(key, res.clone());
-        return res;
-      } catch (err) {
+        const response = await fetch(request);
+        if (!response.ok) throw new Error('Snapshot unavailable');
+        const data = await response.clone().json();
+        if (!Array.isArray(data.prices?.GR) || data.prices.GR.length !== data.hours ||
+            !Number.isFinite(Date.parse(data.generated_at)) || !Number.isFinite(Date.parse(data.start)))
+          throw new Error('Invalid snapshot');
+        await cache.put(key, response.clone()).catch(() => {});
+        return response;
+      } catch (error) {
         const hit = await cache.match(key);
-        if (hit) return hit;
-        throw err;
+        if (!hit) throw error;
+        return new Response(hit.body, { headers: { 'Content-Type': 'application/json', 'X-GR-Cached': '1' } });
       }
     })());
-    return;
-  }
-
-  event.respondWith((async () => {
-    const cache = await caches.open(CACHE);
-    const hit = await cache.match(req, { ignoreSearch: true });
-    const update = fetch(req).then((res) => {
-      if (res.ok) cache.put(req, res.clone());
-      return res;
+  } else if (urls.has(key)) {
+    const refresh = caches.open(CACHE).then(async cache => {
+      const response = await fetch(request);
+      if (response.ok) await cache.put(key, response.clone()).catch(() => {});
+      return response;
     });
-    if (hit) {
-      event.waitUntil(update.catch(() => {}));
-      return hit;
-    }
-    return update;
-  })());
+    event.waitUntil(refresh.catch(() => {}));
+    event.respondWith(caches.open(CACHE).then(async cache => (await cache.match(key)) || refresh));
+  }
 });

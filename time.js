@@ -66,7 +66,7 @@ export function monthKey(ms, tz) {
 // The instant of local midnight on the local day containing `ms`.
 export function startOfDay(ms, tz) {
   const l = local(ms, tz);
-  let t = ms - (l.H * 60 + l.M) * 60000;
+  let t = Math.floor(ms / 60000) * 60000 - (l.H * 60 + l.M) * 60000;
   // A daylight-saving change between midnight and `ms` leaves us an hour off: step to the real midnight.
   for (let i = 0; i < 2; i++) {
     const h = local(t, tz).H;

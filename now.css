@@ -1,0 +1,41 @@
+.now-optional[hidden] { display: none !important; }
+.now-hero .hero { flex-wrap: wrap; }
+.now-hero .hero b { font-size: 13px; border-radius: 6px; background: var(--fill); padding: 3px 6px; }
+.now-high { color: var(--bad-text); }
+.now-negative { color: var(--good-text); }
+.now-averages {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-block: 1px solid var(--hair);
+  margin: 10px 0;
+  padding: 10px 0;
+  gap: 6px;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+.now-averages strong { display: block; color: var(--ink); font-size: clamp(14px, 4vw, 19px); margin-block: 2px; }
+.now-averages small { font-size: 11px; }
+.now-delta { font-variant-numeric: tabular-nums; }
+.now-windows .seg-control { width: 100%; }
+.now-windows .seg-control button { flex: 1; min-width: 0; padding: 9px 2px; }
+.now-day { padding: 12px 0; font-size: 13px; font-variant-numeric: tabular-nums; }
+.now-day + .now-day { border-top: 1px solid var(--hair); }
+.now-day .card-head span, .now-period span { font-size: 12px; }
+.now-day .card-head > span, .now-period span { color: var(--ink-2); }
+.now-period { display: grid; grid-template-columns: 1fr 1.5fr auto; align-items: baseline; gap: 5px; margin-top: 9px; }
+.now-period span { text-align: center; }
+.now-mix .card-head { flex-wrap: wrap; }
+.now-customize { margin: 8px 0 16px; }
+.now-customize summary { color: var(--accent); cursor: pointer; font-size: 14px; padding: 12px 4px; }
+.now-customize > div { display: flex; flex-wrap: wrap; gap: 2px 16px; }
+.now-customize label { min-height: 44px; display: flex; align-items: center; font-size: 14px; cursor: pointer; }
+.now-customize input { width: 18px; height: 18px; margin-right: 8px; accent-color: var(--accent); }
+@media (max-width: 390px) {
+  .now-region .num small { display: block; }
+  .now-hero .hero .value { font-size: 40px; }
+  .now-averages { font-size: 11px; }
+}
+@media (min-width: 760px) {
+  .now-windows > div[aria-live] { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
+  .now-day + .now-day { border-top: 0; }
+}
