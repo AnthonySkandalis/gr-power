@@ -37,3 +37,13 @@ The automated publisher replaces gh-pages. Leave that branch available for data 
 The live dashboard reads only data.json and history.json from the raw gh-pages URLs.
 Local development uses the checked-in fixtures. A service worker retains the last valid
 response for each file and labels cached responses. Snapshot publication frequency is unchanged.
+
+## Background notifications
+
+Open GR Power from the Home Screen, tap the status button, choose Morning Market Briefing and/or Data update failure warning, then save. Each device sets its own Athens time. The default is 08:00. Send Test Notification requests one real Web Push without starting a schedule. Disable on this device removes the server registration and unsubscribes. The separate price threshold alerts still run only while the app is open.
+
+The Cloudflare Worker in worker/ uses a five-minute Cron Trigger. It reads the published snapshot when a briefing is due and revalidates it every 30 minutes while warnings are enabled. This does not start any additional ENTSO-E downloads. Briefings cover the current Athens delivery day, including 23- and 25-hour days. Delivery may be delayed by the browser or device. A missed scheduler run has a 30-minute catch-up window.
+
+Failures, partial updates, runs stuck for four hours, snapshots older than 15 hours and two consecutive unreadable snapshots trigger one warning until recovery. This checks published data only. It cannot detect an unpublished job failure immediately or warn during a complete outage of the notification service.
+
+The Worker stores push endpoints, subscription keys, preferences and delivery markers in a dedicated SQLite Durable Object. Its signing key is generated there once. Short-lived rate limits use hashed client addresses. Keep the same namespace and object name on updates. Never commit private keys. Run npm ci in worker/ and use Wrangler with its wrangler.jsonc. The frontend is deployed separately from the frontend branch. Update the service URL in notifications.js if the Worker moves.

@@ -43,6 +43,19 @@ try {
     // Record notification calls in this isolated context. Never prompt the tester.
     await page.addInitScript(() => {
       window.sent = [];
+      window.actions = [];
+      const realFetch = window.fetch;
+      window.fetch = async (target,options) => {
+        if (!String(target).startsWith('https://gr-power-notifications.')) return realFetch(target,options);
+        const path = new URL(target).pathname;
+        if (path === '/key') return Response.json({key:'A'.repeat(87)});
+        window.actions.push([path,JSON.parse(options.body)]);
+        return Response.json({ok:true});
+      };
+      window.PushManager ||= class {};
+      Object.defineProperty(ServiceWorkerRegistration.prototype,'pushManager',{get:()=>({
+        getSubscription:async()=>null,subscribe:async()=>({toJSON:()=>({}),unsubscribe:async()=>true}),
+      })});
       window.Notification = class {
         static permission = 'granted';
         static async requestPermission() { return 'granted'; }
@@ -70,6 +83,18 @@ try {
     await page.keyboard.press('Escape');
     await page.setViewportSize({width,height:844});
     await click('#status');
+    await button('Send Test Notification');
+    await page.getByLabel('Morning Market Briefing').check();
+    await page.getByLabel('Time in Athens').fill('07:43');
+    await page.getByLabel('Data update failure warning').check();
+    await button('Save notifications');
+    await page.getByText(/Briefing at 07:43/).waitFor();
+    await button('Disable on this device');
+    await page.getByText('Background notifications disabled.').waitFor();
+    const actions = await page.evaluate(()=>window.actions);
+    assert.deepEqual(actions.map(a=>a[0]),['/test','/save','/remove']);
+    assert.equal(actions[1][1].time,'07:43');
+    assert.ok(actions[1][1].morning && actions[1][1].failures);
     await page.getByLabel('At or above €/MWh').fill('1');
     await page.getByLabel('In-app price alerts').check();
     await page.getByLabel('Also notify this device').check();

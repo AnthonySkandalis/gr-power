@@ -7,6 +7,7 @@ import { HOUR, addDays, dayKey, fmtDay, fmtDayHour, fmtHour, local, relativeDay,
 import * as dashboard from './now.js';
 import * as grid from './power.js';
 import { priceDashboard } from './prices.js';
+import { notificationSettings } from './notifications.js';
 import { alertSettings, updateAlerts, externalMarket } from './extras.js';
 
 const ZONES = [
@@ -899,6 +900,7 @@ function openSheet() {
       row('Result', run ? statusText[runState(run)] || run.status : '–'),
       row('Page data made', fmtFull(d?.generated_at)),
       row('Covers', d ? `${fmtDay(T0, state.tz)} – ${fmtDay(T0 + (N - 1) * HOUR, state.tz)}` : '–')),
+    ...notificationSettings(saved,save),
     h('p', { class: 'group-title', text: 'Greek price alerts' }),
     alertSettings(saved, save, render),
     h('p', { class: 'group-title', text: 'Settings' }),

@@ -536,3 +536,8 @@ body:has(dialog[open]) { overflow: hidden; }
 .sources a { padding: 8px 14px; background: var(--fill); border-radius: 12px; }
 .chart .bar-negative:not(.bar-hl) { fill: var(--good); }
 .chart .bar-high:not(.bar-hl) { fill: var(--critical); }
+.push-settings input[type=time] { padding: 6px; border: 0; border-radius: 8px; background: var(--fill); color: var(--ink); font: inherit; }
+.push-settings .link-button { width: 100%; padding: 11px 0; text-align: left; border-top: 1px solid var(--hair); }
+.push-settings .link-button:disabled { opacity: .5; }
+.push-settings .small { margin: 8px 0 12px; line-height: 1.45; }
+.push-settings [role=status] { color: var(--ink); }

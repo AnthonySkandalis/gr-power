@@ -4,7 +4,7 @@ const CACHE = 'gr-power-v2-' + self.registration.scope;
 const remote = 'https://raw.githubusercontent.com/AnthonySkandalis/gr-power/gh-pages/';
 const production = self.location.hostname === 'anthonyskandalis.github.io';
 const APP = ['./', 'index.html', 'app.css', 'app.js', 'charts.js', 'time.js', 'manifest.webmanifest',
-  'extras.js', 'market.js', 'now.js', 'now.css', 'prices.js', 'price-math.js', 'prices.css', 'power.js', 'power.css',
+  'extras.js', 'notifications.js', 'market.js', 'now.js', 'now.css', 'prices.js', 'price-math.js', 'prices.css', 'power.js', 'power.css',
   'icons/icon.svg', 'icons/apple-touch-icon.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 const urls = new Set(APP.map(path => new URL(path, self.registration.scope).href));
 self.addEventListener('install', event => {
@@ -52,4 +52,22 @@ self.addEventListener('fetch', event => {
     event.waitUntil(refresh.catch(() => {}));
     event.respondWith(caches.open(CACHE).then(async cache => (await cache.match(key)) || refresh));
   }
+});
+
+self.addEventListener('push', event => {
+  let message;
+  try { message = event.data?.json(); } catch { /* Always display a visible notification. */ }
+  event.waitUntil(self.registration.showNotification(message?.title || 'GR Power', {
+    body: message?.body || 'Open GR Power for the latest market update.',
+    icon: new URL('icons/icon-192.png',self.registration.scope).href,
+    tag: 'gr-power-' + (message?.tag || 'update'),
+  }));
+});
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  event.waitUntil((async () => {
+    const tabs = await self.clients.matchAll({type:'window',includeUncontrolled:true});
+    const app = tabs.find(tab => tab.url.startsWith(self.registration.scope));
+    return app ? app.focus() : self.clients.openWindow(self.registration.scope);
+  })());
 });
